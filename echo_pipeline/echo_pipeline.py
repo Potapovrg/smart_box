@@ -18,6 +18,16 @@ import sherpa_onnx
 import sounddevice as sd
 
 STT_RATE = 16000
+KEYWORD = "джарвис"
+
+GREEN = "\033[32m"
+RESET = "\033[0m"
+
+
+def highlight_keyword(text: str) -> str:
+    """Wrap KEYWORD occurrences in green ANSI colour."""
+    import re
+    return re.sub(f"({KEYWORD})", f"{GREEN}\\1{RESET}", text, flags=re.IGNORECASE)
 CAPTURE_RATE = 48000          # USB mic native rate
 DECIMATE = CAPTURE_RATE // STT_RATE   # 3
 BLOCK_MS = 100                # block duration in ms
@@ -174,14 +184,16 @@ def main():
                 _r = recognizer.get_result(stream)
                 partial = (_r.text if hasattr(_r, "text") else _r).strip()
                 if partial:
-                    print(f"\r[...] {partial}     ", end="", flush=True)
+                    print(f"\r[...] {highlight_keyword(partial)}     ", end="", flush=True)
 
                 if recognizer.is_endpoint(stream):
                     text = partial
                     recognizer.reset(stream)
 
                     if text:
-                        print(f"\n[STT] {text}", flush=True)
+                        keyword_hit = KEYWORD in text.lower()
+                        label = f"{GREEN}[KW!]{RESET}" if keyword_hit else "[STT]"
+                        print(f"\n{label} {highlight_keyword(text)}", flush=True)
                         print("[TTS] synthesising...", flush=True)
                         playing = True
                         try:
