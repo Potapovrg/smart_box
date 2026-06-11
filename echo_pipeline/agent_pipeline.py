@@ -15,10 +15,12 @@ import argparse
 import json
 import os
 import queue
+import re
 import subprocess
 import sys
 import threading
 
+import numpy as np
 import sounddevice as sd
 
 # Reuse the building blocks from the working echo pipeline.
@@ -39,7 +41,20 @@ from echo_pipeline import (
 
 CYAN = "\033[36m"
 YELLOW = "\033[33m"
+GREEN_BOLD = "\033[1;32m"
 DIM = "\033[2m"
+
+# --- Yandex Music voice routing -------------------------------------------- #
+# "Включи <artist/track>" and synonyms route straight to the player (no LLM).
+MUSIC_TRIGGERS = ("включи", "включай", "поставь", "запусти", "сыграй")
+MUSIC_PATTERN = re.compile(
+    r"^\s*(?:" + "|".join(MUSIC_TRIGGERS) + r")\b[\s,]*(.+)$", re.IGNORECASE
+)
+# Stop playback: "стоп", "останови", "выключи музыку", "хватит".
+STOP_PATTERN = re.compile(
+    r"^\s*(?:стоп|останови(?:сь|ть)?|выключи\s+музык\w*|хватит)\b", re.IGNORECASE
+)
+YM_TOKEN_FILE = os.path.expanduser("~/.ym_token.json")
 
 
 class Brain:
@@ -101,11 +116,21 @@ def stdin_reader(text_q, stop_evt):
             break
 
 
-def handle_turn(brain, tts, source, text, spk_target, set_busy):
-    """Send one utterance to the agent, print the dialog, speak the reply."""
+def speak(tts, text, spk_target):
+    """Synthesise text and play it on the speaker (blocking)."""
+    result = tts.generate(text, sid=0, speed=1.0)
+    samples = np.array(result.samples, dtype=np.float32)
+    play_via_pipewire(samples, result.sample_rate, target=spk_target)
+
+
+def print_user(source, text):
     tag = f"{DIM}(голос){RESET}" if source == "voice" else f"{DIM}(текст){RESET}"
     print(f"\n{CYAN}Вы{RESET} {tag}: {highlight_keyword(text)}", flush=True)
 
+
+def handle_turn(brain, tts, source, text, spk_target, set_busy):
+    """Send one utterance to the agent, print the dialog, speak the reply."""
+    print_user(source, text)
     set_busy(True)
     try:
         reply, reasoning, err = brain.ask(text)
@@ -116,13 +141,77 @@ def handle_turn(brain, tts, source, text, spk_target, set_busy):
         if not reply:
             reply = "Извините, я не смог ответить."
         print(f"{YELLOW}Джарвис{RESET}: {reply}", flush=True)
-
-        result = tts.generate(reply, sid=0, speed=1.0)
-        import numpy as np
-        samples = np.array(result.samples, dtype=np.float32)
-        play_via_pipewire(samples, result.sample_rate, target=spk_target)
+        speak(tts, reply, spk_target)
     except Exception as e:
         print(f"{YELLOW}[playback/agent error]{RESET} {e}", flush=True)
+    finally:
+        set_busy(False)
+
+
+def stop_music():
+    """Kill any running cvlc playback started by the music player."""
+    subprocess.run(["pkill", "-f", "cvlc.*--play-and-exit"], capture_output=True)
+
+
+def _read_json_line(proc, timeout):
+    """Read one line from proc.stdout with a timeout (None if it doesn't arrive)."""
+    box = {}
+
+    def reader():
+        box["line"] = proc.stdout.readline()
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    t.join(timeout)
+    return box.get("line")
+
+
+def handle_music(system_python, player_path, tts, source, text, query, spk_target, set_busy):
+    """Route "Включи <query>" to the Yandex Music player; speak a confirmation.
+
+    The player runs in the background (music keeps playing after we return);
+    we only wait for its first JSON event to know what's playing or why not.
+    """
+    print_user(source, text)
+    print(f"{GREEN_BOLD}♪ музыка:{RESET} {query}", flush=True)
+    set_busy(True)
+    try:
+        if not os.path.exists(YM_TOKEN_FILE):
+            msg = "Яндекс Музыка не настроена. Нужна авторизация."
+            print(f"{YELLOW}Джарвис{RESET}: {msg}", flush=True)
+            speak(tts, msg, spk_target)
+            return
+
+        proc = subprocess.Popen(
+            [system_python, player_path, query],
+            stdout=subprocess.PIPE, stderr=None, text=True, env=os.environ.copy(),
+        )
+        line = _read_json_line(proc, timeout=30)
+        if not line:
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            stop_music()
+            msg = "Не удалось включить музыку, превышено время ожидания."
+            print(f"{YELLOW}Джарвис{RESET}: {msg}", flush=True)
+            speak(tts, msg, spk_target)
+            return
+
+        data = json.loads(line)
+        if data.get("ok") and data.get("action") == "playing":
+            track = (data.get("track") or "").strip()
+            artist = (data.get("artist") or "").strip()
+            msg = f"Включаю {track}" + (f", {artist}" if artist else "")
+            print(f"{YELLOW}Джарвис{RESET}: {msg}", flush=True)
+            speak(tts, msg, spk_target)
+            # music keeps playing in the background process
+        else:
+            err = data.get("error") or "Не удалось включить музыку."
+            print(f"{YELLOW}Джарвис{RESET}: {err}", flush=True)
+            speak(tts, err, spk_target)
+    except Exception as e:
+        print(f"{YELLOW}[music error]{RESET} {e}", flush=True)
     finally:
         set_busy(False)
 
@@ -138,9 +227,13 @@ def main():
     ap.add_argument("--agent-mode", choices=["minimal", "full"], default="minimal",
                     help="Hermes capability level (ignored for --backend direct)")
     ap.add_argument("--sidecar", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "hermes_sidecar.py"))
+    ap.add_argument("--player", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "yandex_music_player.py"),
+                    help="Yandex Music player script (runs under --system-python)")
+    ap.add_argument("--no-music", action="store_true", help="Disable Yandex Music routing")
     ap.add_argument("--system-python", default="python3",
                     help="Interpreter that has Hermes installed (system python3)")
     args = ap.parse_args()
+    music_on = not args.no_music
 
     mic_device = args.mic_device
     if mic_device is None:
@@ -157,8 +250,10 @@ def main():
     print(f"Starting Hermes brain (backend={args.backend}, mode={args.agent_mode})...", flush=True)
     brain = Brain(args.sidecar, args.backend, args.agent_mode, args.system_python)
 
-    print(f"\nReady. Говорите в микрофон или печатайте команду и жмите Enter "
-          f"({DIM}/quit — выход{RESET}).\n", flush=True)
+    print(f"\nReady. Говорите в микрофон или печатайте команду и жмите Enter.", flush=True)
+    if music_on:
+        print(f"{DIM}  Музыка: «Включи <исполнитель/трек>», стоп — «Стоп».{RESET}", flush=True)
+    print(f"{DIM}  Выход: /quit{RESET}\n", flush=True)
 
     audio_q: queue.Queue = queue.Queue()
     text_q: queue.Queue = queue.Queue()
@@ -167,6 +262,26 @@ def main():
 
     def set_busy(v):
         busy["flag"] = v
+
+    def route(source, text):
+        """Dispatch one utterance: stop music / play music / agent chat."""
+        if music_on and STOP_PATTERN.match(text):
+            print_user(source, text)
+            stop_music()
+            print(f"{YELLOW}Джарвис{RESET}: Останавливаю.", flush=True)
+            set_busy(True)
+            try:
+                speak(tts, "Останавливаю.", args.spk_target)
+            finally:
+                set_busy(False)
+            return
+        if music_on:
+            m = MUSIC_PATTERN.match(text)
+            if m and m.group(1).strip():
+                handle_music(args.system_python, args.player, tts, source, text,
+                             m.group(1).strip(), args.spk_target, set_busy)
+                return
+        handle_turn(brain, tts, source, text, args.spk_target, set_busy)
 
     def mic_callback(indata, frames, time_info, status):
         if status:
@@ -191,7 +306,7 @@ def main():
                     if typed.lower() in QUIT_TOKENS:
                         stop_evt.set()
                         break
-                    handle_turn(brain, tts, "text", typed, args.spk_target, set_busy)
+                    route("text", typed)
                     while not audio_q.empty():
                         audio_q.get_nowait()
                     continue
@@ -218,7 +333,7 @@ def main():
                     text = partial
                     recognizer.reset(stream)
                     if text:
-                        handle_turn(brain, tts, "voice", text, args.spk_target, set_busy)
+                        route("voice", text)
                         while not audio_q.empty():
                             audio_q.get_nowait()
 
