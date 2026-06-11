@@ -133,9 +133,12 @@ def get_best_download_info(client, track):
 
 
 def stop_current_playback():
-    """Kill any running cvlc instances for clean playback."""
+    """Kill any running VLC instances for clean playback.
+
+    `cvlc` execs `vlc -I dummy ...`, so match the live `vlc` process.
+    """
     try:
-        subprocess.run(["pkill", "-f", "cvlc.*--play-and-exit"], capture_output=True)
+        subprocess.run(["pkill", "-f", "vlc.*play-and-exit"], capture_output=True)
     except Exception:
         pass
 

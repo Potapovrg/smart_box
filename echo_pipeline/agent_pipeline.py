@@ -50,10 +50,13 @@ MUSIC_TRIGGERS = ("включи", "включай", "поставь", "запу�
 MUSIC_PATTERN = re.compile(
     r"^\s*(?:" + "|".join(MUSIC_TRIGGERS) + r")\b[\s,]*(.+)$", re.IGNORECASE
 )
-# Stop playback: "стоп", "останови", "выключи музыку", "хватит".
+# Stop playback (full utterance / typed): "стоп", "останови", "выключи музыку"…
 STOP_PATTERN = re.compile(
     r"^\s*(?:стоп|останови(?:сь|ть)?|выключи\s+музык\w*|хватит)\b", re.IGNORECASE
 )
+# Stop word anywhere in a partial transcript — used to interrupt music fast,
+# without waiting for end-of-utterance silence detection.
+STOP_WORD_RE = re.compile(r"\b(?:стоп|останови|хватит|выключи)\b", re.IGNORECASE)
 YM_TOKEN_FILE = os.path.expanduser("~/.ym_token.json")
 
 
@@ -149,8 +152,12 @@ def handle_turn(brain, tts, source, text, spk_target, set_busy):
 
 
 def stop_music():
-    """Kill any running cvlc playback started by the music player."""
-    subprocess.run(["pkill", "-f", "cvlc.*--play-and-exit"], capture_output=True)
+    """Kill any running VLC playback started by the music player.
+
+    `cvlc` execs `vlc -I dummy ...`, so the live process is `vlc` — match on
+    that (not `cvlc`) or playback never gets killed on command.
+    """
+    subprocess.run(["pkill", "-f", "vlc.*play-and-exit"], capture_output=True)
 
 
 def _read_json_line(proc, timeout):
@@ -166,7 +173,13 @@ def _read_json_line(proc, timeout):
     return box.get("line")
 
 
-def handle_music(system_python, player_path, tts, source, text, query, spk_target, set_busy):
+def is_music_playing(state):
+    """True if the background music player process is still alive."""
+    p = state.get("proc")
+    return p is not None and p.poll() is None
+
+
+def handle_music(system_python, player_path, tts, source, text, query, spk_target, set_busy, state):
     """Route "Включи <query>" to the Yandex Music player; speak a confirmation.
 
     The player runs in the background (music keeps playing after we return);
@@ -181,6 +194,7 @@ def handle_music(system_python, player_path, tts, source, text, query, spk_targe
             [system_python, player_path, query],
             stdout=subprocess.PIPE, stderr=None, text=True, env=os.environ.copy(),
         )
+        state["proc"] = proc
         line = _read_json_line(proc, timeout=30)
         if not line:
             try:
@@ -260,23 +274,30 @@ def main():
     def set_busy(v):
         busy["flag"] = v
 
-    def route(source, text):
-        """Dispatch one utterance: stop music / play music / agent chat."""
-        if music_on and STOP_PATTERN.match(text):
-            print_user(source, text)
-            stop_music()
-            print(f"{YELLOW}Джарвис{RESET}: Останавливаю.", flush=True)
+    music_state = {"proc": None}
+
+    def do_stop(source, text, confirm=True):
+        print_user(source, text)
+        stop_music()
+        music_state["proc"] = None
+        print(f"{YELLOW}Джарвис{RESET}: Останавливаю.", flush=True)
+        if confirm:
             set_busy(True)
             try:
                 speak(tts, "Останавливаю.", args.spk_target)
             finally:
                 set_busy(False)
+
+    def route(source, text):
+        """Dispatch one utterance: stop music / play music / agent chat."""
+        if music_on and STOP_PATTERN.match(text):
+            do_stop(source, text)
             return
         if music_on:
             m = MUSIC_PATTERN.match(text)
             if m and m.group(1).strip():
                 handle_music(args.system_python, args.player, tts, source, text,
-                             m.group(1).strip(), args.spk_target, set_busy)
+                             m.group(1).strip(), args.spk_target, set_busy, music_state)
                 return
         handle_turn(brain, tts, source, text, args.spk_target, set_busy)
 
@@ -325,6 +346,16 @@ def main():
                 if partial:
                     print(f"\r{DIM}[...] {highlight_keyword(partial)}{RESET}     ",
                           end="", flush=True)
+
+                # Interrupt music as soon as a stop word appears in the partial,
+                # without waiting for end-of-utterance silence detection.
+                if music_on and partial and is_music_playing(music_state) \
+                        and STOP_WORD_RE.search(partial):
+                    recognizer.reset(stream)
+                    do_stop("voice", "стоп")
+                    while not audio_q.empty():
+                        audio_q.get_nowait()
+                    continue
 
                 if recognizer.is_endpoint(stream):
                     text = partial
