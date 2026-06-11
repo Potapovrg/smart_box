@@ -69,9 +69,9 @@ class Brain:
             self.proc.stdin.flush()
             line = self.proc.stdout.readline()
         if not line:
-            return "", "sidecar closed"
+            return "", "", "sidecar closed"
         msg = json.loads(line)
-        return msg.get("response", ""), msg.get("error")
+        return msg.get("response", ""), msg.get("reasoning", ""), msg.get("error")
 
     def close(self):
         try:
@@ -108,9 +108,11 @@ def handle_turn(brain, tts, source, text, spk_target, set_busy):
 
     set_busy(True)
     try:
-        reply, err = brain.ask(text)
+        reply, reasoning, err = brain.ask(text)
         if err:
             print(f"{YELLOW}[agent error]{RESET} {err}", flush=True)
+        if reasoning:
+            print(f"{DIM}💭 {reasoning}{RESET}", flush=True)
         if not reply:
             reply = "Извините, я не смог ответить."
         print(f"{YELLOW}Джарвис{RESET}: {reply}", flush=True)

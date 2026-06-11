@@ -56,10 +56,12 @@ class DirectBackend:
         resp = self.client.chat.completions.create(
             model=MODEL, messages=msgs, max_tokens=512,
         )
-        reply = (resp.choices[0].message.content or "").strip()
+        msg = resp.choices[0].message
+        reply = (msg.content or "").strip()
+        reasoning = (getattr(msg, "reasoning_content", "") or "").strip()
         self.history.append({"role": "user", "content": text})
         self.history.append({"role": "assistant", "content": reply})
-        return reply
+        return reply, reasoning
 
 
 # --------------------------------------------------------------------------- #
@@ -130,11 +132,14 @@ class HermesBackend:
 
         result = self.agent.run_conversation(**kwargs)
         reply = self._extract(result)
+        reasoning = ""
+        if isinstance(result, dict):
+            reasoning = (result.get("last_reasoning") or "").strip()
 
         if self.mode == "minimal":
             self.history.append({"role": "user", "content": text})
             self.history.append({"role": "assistant", "content": reply})
-        return reply
+        return reply, reasoning
 
 
 def main():
@@ -169,11 +174,11 @@ def main():
             if not text:
                 emit({"response": "", "error": "empty text"})
                 continue
-            reply = backend.ask(text)
-            emit({"response": reply, "error": None})
+            reply, reasoning = backend.ask(text)
+            emit({"response": reply, "reasoning": reasoning, "error": None})
         except Exception as e:
             log(f"request error: {e!r}")
-            emit({"response": "", "error": repr(e)})
+            emit({"response": "", "reasoning": "", "error": repr(e)})
 
 
 if __name__ == "__main__":
