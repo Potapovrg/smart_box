@@ -39,8 +39,13 @@ ENV.setdefault("XDG_RUNTIME_DIR", "/run/user/1000")
 # ---------------------------------------------------------------------------
 
 
-def get_client():
-    """Return an authenticated yandex_music.Client, running device_auth if needed."""
+def get_client(allow_anonymous=False):
+    """Return a yandex_music.Client.
+
+    Order: valid stored token → (if allow_anonymous) anonymous client for 30s
+    previews → otherwise interactive device_auth. Anonymous mode never blocks
+    on a login prompt, so playback works with no token (preview only).
+    """
     from yandex_music import Client
 
     # Try existing token
@@ -55,9 +60,15 @@ def get_client():
                 client.account_status()
                 return client
             except Exception:
-                print("[ym] stored token expired, re-authenticating...", file=sys.stderr)
+                print("[ym] stored token expired", file=sys.stderr)
 
-    # Device auth flow
+    # No usable token: for playback, fall back to anonymous (30s previews)
+    # instead of blocking on the interactive device-auth prompt.
+    if allow_anonymous:
+        print("[ym] no token — anonymous mode (30-second previews)", file=sys.stderr)
+        return Client().init()
+
+    # Device auth flow (only when explicitly requested, e.g. --auth)
     client = Client()
     print("\n" + "=" * 60, file=sys.stderr)
     print("  Yandex Music — Device Authentication", file=sys.stderr)
@@ -105,19 +116,20 @@ def search_best_track(client, query, top_n=1):
     return result.tracks.results[:top_n]
 
 
-def get_best_download_url(client, track):
-    """Get the best available direct download URL for a track."""
+def get_best_download_info(client, track):
+    """Return the best available DownloadInfo (prefer mp3, highest bitrate).
+
+    Works for both authenticated (full track) and anonymous (30s preview)
+    clients; inspect the returned object's .preview flag to tell them apart.
+    """
     infos = client.tracks_download_info(track.id, get_direct_links=True)
     if not infos:
         return None
-
-    # Prefer highest bitrate mp3
-    best = None
-    for info in infos:
-        if info.codec == "mp3" and info.direct_link:
-            if best is None or info.bitrate_in_kbps > best.bitrate_in_kbps:
-                best = info
-    return best.direct_link if best else None
+    usable = [i for i in infos if i.direct_link]
+    if not usable:
+        return None
+    mp3 = [i for i in usable if i.codec == "mp3"] or usable
+    return max(mp3, key=lambda i: i.bitrate_in_kbps or 0)
 
 
 def stop_current_playback():
@@ -168,8 +180,8 @@ def report_playback(client, track):
 
 
 def cmd_play(args):
-    """Search and play a track."""
-    client = get_client()
+    """Search and play a track (full track if authenticated, else 30s preview)."""
+    client = get_client(allow_anonymous=True)
 
     query = " ".join(args.query)
     print(f"[ym] Searching: {query}", file=sys.stderr)
@@ -199,24 +211,27 @@ def cmd_play(args):
     duration = track.duration_ms // 1000 if track.duration_ms else 0
     print(f"[ym] Playing: {track.title} — {artist_str} ({duration}s)", file=sys.stderr)
 
-    url = get_best_download_url(client, track)
-    if not url:
+    info = get_best_download_info(client, track)
+    if not info:
         emit({"ok": False, "error": f"Не удалось получить ссылку для {track.title} — {artist_str}"})
         return
+    url = info.direct_link
+    is_preview = bool(getattr(info, "preview", False))
 
     emit({
         "ok": True,
         "track": track.title,
         "artist": artist_str,
         "duration_sec": duration,
+        "preview": is_preview,
         "action": "playing",
     })
 
     # Play (blocking)
     ok = play_track(url)
 
-    # Report
-    if ok:
+    # Report only full-track plays (play_audio needs auth; previews are anonymous)
+    if ok and not is_preview:
         report_playback(client, track)
 
     emit({
@@ -266,9 +281,12 @@ def cmd_status(args):
 
 
 def emit(obj):
-    """Write JSON to stdout."""
-    sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
-    sys.stdout.flush()
+    """Write JSON to stdout; ignore a closed pipe (caller may have moved on)."""
+    try:
+        sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        sys.stdout.flush()
+    except BrokenPipeError:
+        pass
 
 
 def main():

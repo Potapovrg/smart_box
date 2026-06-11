@@ -173,15 +173,10 @@ def handle_music(system_python, player_path, tts, source, text, query, spk_targe
     we only wait for its first JSON event to know what's playing or why not.
     """
     print_user(source, text)
-    print(f"{GREEN_BOLD}♪ музыка:{RESET} {query}", flush=True)
+    preview_note = "" if os.path.exists(YM_TOKEN_FILE) else f" {DIM}(демо 30с — нет токена){RESET}"
+    print(f"{GREEN_BOLD}♪ музыка:{RESET} {query}{preview_note}", flush=True)
     set_busy(True)
     try:
-        if not os.path.exists(YM_TOKEN_FILE):
-            msg = "Яндекс Музыка не настроена. Нужна авторизация."
-            print(f"{YELLOW}Джарвис{RESET}: {msg}", flush=True)
-            speak(tts, msg, spk_target)
-            return
-
         proc = subprocess.Popen(
             [system_python, player_path, query],
             stdout=subprocess.PIPE, stderr=None, text=True, env=os.environ.copy(),
@@ -202,7 +197,9 @@ def handle_music(system_python, player_path, tts, source, text, query, spk_targe
         if data.get("ok") and data.get("action") == "playing":
             track = (data.get("track") or "").strip()
             artist = (data.get("artist") or "").strip()
-            msg = f"Включаю {track}" + (f", {artist}" if artist else "")
+            preview = bool(data.get("preview"))
+            prefix = "Включаю демо, тридцать секунд: " if preview else "Включаю "
+            msg = prefix + track + (f", {artist}" if artist else "")
             print(f"{YELLOW}Джарвис{RESET}: {msg}", flush=True)
             speak(tts, msg, spk_target)
             # music keeps playing in the background process
@@ -341,6 +338,8 @@ def main():
         pass
     finally:
         stop_evt.set()
+        if music_on:
+            stop_music()
         brain.close()
         print("\nBye.")
 
