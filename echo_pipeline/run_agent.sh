@@ -13,8 +13,8 @@ MODEL_DIR="$HOME/echo_app/models"
 STT_MODEL="$MODEL_DIR/sherpa-onnx-streaming-zipformer-small-ru-vosk-int8-2025-08-16"
 TTS_MODEL="$MODEL_DIR/vits-piper-ru_RU-ruslan-medium"
 
-# System interpreter that has Hermes installed (NOT the venv one).
-SYSTEM_PYTHON="${SYSTEM_PYTHON:-/usr/bin/python3}"
+# Interpreter that has Hermes installed (the smart_box venv on this Pi).
+SYSTEM_PYTHON="${SYSTEM_PYTHON:-/home/pi/smart_box/venv/bin/python3}"
 
 # DeepSeek credentials/model: prefer ~/.hermes/.env, allow env override.
 if [ -f "$HOME/.hermes/.env" ]; then

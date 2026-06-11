@@ -81,18 +81,24 @@ class Brain:
             pass
 
 
+QUIT_TOKENS = ("/quit", "/q", "/exit")
+
+
 def stdin_reader(text_q, stop_evt):
-    """Read typed lines from the console and enqueue them as agent requests."""
+    """Read typed lines from the console and enqueue them as agent requests.
+
+    Quit commands are enqueued (not acted on directly) so any text typed
+    before them is still processed in order by the main loop.
+    """
     for line in sys.stdin:
         if stop_evt.is_set():
             break
         line = line.strip()
         if not line:
             continue
-        if line.lower() in ("/quit", "/q", "/exit"):
-            stop_evt.set()
-            break
         text_q.put(line)
+        if line.lower() in QUIT_TOKENS:
+            break
 
 
 def handle_turn(brain, tts, source, text, spk_target, set_busy):
@@ -180,6 +186,9 @@ def main():
                 # 1) Typed commands take priority.
                 try:
                     typed = text_q.get_nowait()
+                    if typed.lower() in QUIT_TOKENS:
+                        stop_evt.set()
+                        break
                     handle_turn(brain, tts, "text", typed, args.spk_target, set_busy)
                     while not audio_q.empty():
                         audio_q.get_nowait()
