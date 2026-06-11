@@ -25,9 +25,20 @@ RESET = "\033[0m"
 
 
 def highlight_keyword(text: str) -> str:
-    """Wrap KEYWORD occurrences in green ANSI colour."""
+    """Find KEYWORD anywhere in a word, split it out, capitalise, and colour green."""
     import re
-    return re.sub(f"({KEYWORD})", f"{GREEN}\\1{RESET}", text, flags=re.IGNORECASE)
+
+    def replace(m):
+        pre, kw, post = m.group(1), m.group(2), m.group(3)
+        parts = []
+        if pre:
+            parts.append(pre)
+        parts.append(f"{GREEN}{kw.capitalize()}{RESET}")
+        if post:
+            parts.append(post)
+        return " ".join(parts)
+
+    return re.sub(rf"(\S*)({KEYWORD})(\S*)", replace, text, flags=re.IGNORECASE)
 CAPTURE_RATE = 48000          # USB mic native rate
 DECIMATE = CAPTURE_RATE // STT_RATE   # 3
 BLOCK_MS = 100                # block duration in ms
