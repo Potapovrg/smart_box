@@ -1,2 +1,5 @@
 *:Zone.Identifier
 .ym_token.json
+
+__pycache__/
+*.pyc

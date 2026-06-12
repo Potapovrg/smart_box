@@ -19,9 +19,12 @@ import re
 import subprocess
 import sys
 import threading
+import time
 
 import numpy as np
 import sounddevice as sd
+
+from eyes import EyesController
 
 # Reuse the building blocks from the working echo pipeline.
 from echo_pipeline import (
@@ -131,10 +134,11 @@ def print_user(source, text):
     print(f"\n{CYAN}Вы{RESET} {tag}: {highlight_keyword(text)}", flush=True)
 
 
-def handle_turn(brain, tts, source, text, spk_target, set_busy):
+def handle_turn(brain, tts, source, text, spk_target, set_busy, set_phase):
     """Send one utterance to the agent, print the dialog, speak the reply."""
     print_user(source, text)
     set_busy(True)
+    set_phase("thinking")  # counterclockwise while the LLM works
     try:
         reply, reasoning, err = brain.ask(text)
         if err:
@@ -144,10 +148,12 @@ def handle_turn(brain, tts, source, text, spk_target, set_busy):
         if not reply:
             reply = "Извините, я не смог ответить."
         print(f"{YELLOW}Джарвис{RESET}: {reply}", flush=True)
+        set_phase("speaking")  # clockwise while speaking the answer
         speak(tts, reply, spk_target)
     except Exception as e:
         print(f"{YELLOW}[playback/agent error]{RESET} {e}", flush=True)
     finally:
+        set_phase(None)
         set_busy(False)
 
 
@@ -179,7 +185,7 @@ def is_music_playing(state):
     return p is not None and p.poll() is None
 
 
-def handle_music(system_python, player_path, tts, source, text, query, spk_target, set_busy, state):
+def handle_music(system_python, player_path, tts, source, text, query, spk_target, set_busy, set_phase, state):
     """Route "Включи <query>" to the Yandex Music player; speak a confirmation.
 
     The player runs in the background (music keeps playing after we return);
@@ -189,6 +195,7 @@ def handle_music(system_python, player_path, tts, source, text, query, spk_targe
     preview_note = "" if os.path.exists(YM_TOKEN_FILE) else f" {DIM}(демо 30с — нет токена){RESET}"
     print(f"{GREEN_BOLD}♪ музыка:{RESET} {query}{preview_note}", flush=True)
     set_busy(True)
+    set_phase("thinking")  # masked by the music state once playback starts (Q2)
     try:
         proc = subprocess.Popen(
             [system_python, player_path, query],
@@ -204,6 +211,7 @@ def handle_music(system_python, player_path, tts, source, text, query, spk_targe
             stop_music()
             msg = "Не удалось включить музыку, превышено время ожидания."
             print(f"{YELLOW}Джарвис{RESET}: {msg}", flush=True)
+            set_phase("speaking")
             speak(tts, msg, spk_target)
             return
 
@@ -215,15 +223,18 @@ def handle_music(system_python, player_path, tts, source, text, query, spk_targe
             prefix = "Включаю демо, тридцать секунд: " if preview else "Включаю "
             msg = prefix + track + (f", {artist}" if artist else "")
             print(f"{YELLOW}Джарвис{RESET}: {msg}", flush=True)
+            set_phase("speaking")
             speak(tts, msg, spk_target)
             # music keeps playing in the background process
         else:
             err = data.get("error") or "Не удалось включить музыку."
             print(f"{YELLOW}Джарвис{RESET}: {err}", flush=True)
+            set_phase("speaking")
             speak(tts, err, spk_target)
     except Exception as e:
         print(f"{YELLOW}[music error]{RESET} {e}", flush=True)
     finally:
+        set_phase(None)
         set_busy(False)
 
 
@@ -243,6 +254,10 @@ def main():
     ap.add_argument("--no-music", action="store_true", help="Disable Yandex Music routing")
     ap.add_argument("--system-python", default="python3",
                     help="Interpreter that has Hermes installed (system python3)")
+    ap.add_argument("--eyes-port", default=None,
+                    help="ESP32 eyes serial port (default: auto-detect)")
+    ap.add_argument("--eyes-baud", type=int, default=115200, help="ESP32 eyes baud rate")
+    ap.add_argument("--no-eyes", action="store_true", help="Disable the ESP32 eyes display")
     args = ap.parse_args()
     music_on = not args.no_music
 
@@ -275,17 +290,49 @@ def main():
         busy["flag"] = v
 
     music_state = {"proc": None}
+    # User-speech activity, for the ESP32 eyes (horizontal while speaking).
+    hear = {"active": False, "ts": 0.0}
+    # Agent activity phase: None | "thinking" (CCW) | "speaking" (CW).
+    agent_phase = {"v": None}
+
+    def set_phase(p):
+        agent_phase["v"] = p
+
+    eyes = EyesController(port=args.eyes_port, baud=args.eyes_baud,
+                          enabled=not args.no_eyes)
+
+    def eyes_poller():
+        """Map pipeline state to eye animation.
+
+        Priority: user speaking > music > assistant speaking > thinking > idle.
+        """
+        while not stop_evt.is_set():
+            speaking = hear["active"] and (time.monotonic() - hear["ts"] < 2.0)
+            if speaking:
+                eyes.set_state("listening")          # horizontal
+            elif is_music_playing(music_state):
+                eyes.set_state("music")              # vertical
+            elif agent_phase["v"] == "speaking":
+                eyes.set_state("speaking")           # clockwise
+            elif agent_phase["v"] == "thinking":
+                eyes.set_state("thinking")           # counterclockwise
+            else:
+                eyes.set_state("idle")               # center
+            time.sleep(0.1)
 
     def do_stop(source, text, confirm=True):
         print_user(source, text)
+        hear["active"] = False
         stop_music()
         music_state["proc"] = None
         print(f"{YELLOW}Джарвис{RESET}: Останавливаю.", flush=True)
         if confirm:
             set_busy(True)
+            set_phase("speaking")  # clockwise while saying "Останавливаю." (music already gone)
             try:
                 speak(tts, "Останавливаю.", args.spk_target)
             finally:
+                set_phase(None)
                 set_busy(False)
 
     def route(source, text):
@@ -297,9 +344,9 @@ def main():
             m = MUSIC_PATTERN.match(text)
             if m and m.group(1).strip():
                 handle_music(args.system_python, args.player, tts, source, text,
-                             m.group(1).strip(), args.spk_target, set_busy, music_state)
+                             m.group(1).strip(), args.spk_target, set_busy, set_phase, music_state)
                 return
-        handle_turn(brain, tts, source, text, args.spk_target, set_busy)
+        handle_turn(brain, tts, source, text, args.spk_target, set_busy, set_phase)
 
     def mic_callback(indata, frames, time_info, status):
         if status:
@@ -309,6 +356,9 @@ def main():
 
     reader = threading.Thread(target=stdin_reader, args=(text_q, stop_evt), daemon=True)
     reader.start()
+
+    eyes_thread = threading.Thread(target=eyes_poller, daemon=True)
+    eyes_thread.start()
 
     stream = recognizer.create_stream()
 
@@ -344,6 +394,8 @@ def main():
                 _r = recognizer.get_result(stream)
                 partial = (_r.text if hasattr(_r, "text") else _r).strip()
                 if partial:
+                    hear["active"] = True
+                    hear["ts"] = time.monotonic()
                     print(f"\r{DIM}[...] {highlight_keyword(partial)}{RESET}     ",
                           end="", flush=True)
 
@@ -360,6 +412,7 @@ def main():
                 if recognizer.is_endpoint(stream):
                     text = partial
                     recognizer.reset(stream)
+                    hear["active"] = False
                     if text:
                         route("voice", text)
                         while not audio_q.empty():
@@ -371,6 +424,8 @@ def main():
         stop_evt.set()
         if music_on:
             stop_music()
+        eyes.set_state("idle")
+        eyes.close()
         brain.close()
         print("\nBye.")
 

@@ -37,6 +37,17 @@ fi
 # shellcheck disable=SC1091
 source "$VENV/bin/activate"
 
+# Kill any stale instance from a previous run. An orphaned agent_pipeline.py
+# (terminal closed / SSH dropped / killed without /quit) keeps holding the
+# ESP32 eyes serial port, the USB mic and the BT speaker — a fresh run then
+# can't drive the eyes cleanly (two pollers fight over the port). Reap them.
+if pkill -f "[a]gent_pipeline.py"; then
+    echo "Killed stale agent_pipeline.py instance(s); waiting for port release..."
+fi
+pkill -f "[h]ermes_sidecar.py" 2>/dev/null || true
+# Give the OS a moment to release /dev/ttyACM* and the audio devices.
+sleep 1
+
 # Reconnect JBL if needed.
 BT_MAC="C8:2B:6B:67:0A:E0"
 if ! bluetoothctl info "$BT_MAC" 2>/dev/null | grep -q "Connected: yes"; then
